@@ -1,4 +1,3 @@
 #!/bin/bash
-
-curl -fsS "https://cloudflare.com/cdn-cgi/trace" | grep -qE "warp=(plus|on)" || exit 1
-exit 0
+set -euo pipefail
+curl -fsS --max-time 8 https://cloudflare.com/cdn-cgi/trace | grep -qE 'warp=(on|plus)'

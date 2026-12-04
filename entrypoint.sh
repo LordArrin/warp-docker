@@ -1,79 +1,124 @@
 #!/bin/bash
+set -Eeuo pipefail
 
-# exit when any command fails
-set -e
+log() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
+die() { log "FATAL: $*"; exit 1; }
 
-# create a tun device if not exist
-# allow passing device to ensure compatibility with Podman
-if [ ! -e /dev/net/tun ]; then
-    sudo mkdir -p /dev/net
-    sudo mknod /dev/net/tun c 10 200
-    sudo chmod 600 /dev/net/tun
+WARP_START_TIMEOUT="${WARP_START_TIMEOUT:-30}"
+WARP_CONNECT_TIMEOUT="${WARP_CONNECT_TIMEOUT:-60}"
+warp_pid=""
+gost_pid=""
+
+shutdown() {
+    trap - TERM INT
+    if [[ -n "$gost_pid" ]]; then kill -TERM "$gost_pid" 2>/dev/null || true; fi
+    if [[ -n "$warp_pid" ]]; then kill -TERM "$warp_pid" 2>/dev/null || true; fi
+    wait || true
+    exit 0
+}
+trap shutdown TERM INT
+
+if [[ ! -e /dev/net/tun ]]; then
+    mkdir -p /dev/net
+    mknod /dev/net/tun c 10 200
+    chmod 600 /dev/net/tun
 fi
 
-# start dbus
-sudo mkdir -p /run/dbus
-if [ -f /run/dbus/pid ]; then
-    sudo rm /run/dbus/pid
-fi
-sudo dbus-daemon --config-file=/usr/share/dbus-1/system.conf
+install -d -m 0777 /run/dbus
+rm -f /run/dbus/pid
+dbus-daemon --config-file=/usr/share/dbus-1/system.conf
 
-# start the daemon
-sudo warp-svc --accept-tos &
+warp-svc --accept-tos &
+warp_pid=$!
+echo "$warp_pid" > /run/warp-svc.pid
 
-# sleep to wait for the daemon to start, default 2 seconds
-sleep "$WARP_SLEEP"
+deadline=$((SECONDS + WARP_START_TIMEOUT))
+until warp-cli --accept-tos status >/dev/null 2>&1; do
+    kill -0 "$warp_pid" 2>/dev/null || die "warp-svc exited during startup"
+    (( SECONDS < deadline )) || die "warp-svc not ready within ${WARP_START_TIMEOUT}s"
+    sleep 1
+done
+log "warp-svc is ready"
 
-# if /var/lib/cloudflare-warp/reg.json not exists, setup new warp client
-if [ ! -f /var/lib/cloudflare-warp/reg.json ]; then
-    # if /var/lib/cloudflare-warp/mdm.xml not exists or REGISTER_WHEN_MDM_EXISTS not empty, register the warp client
-    if [ ! -f /var/lib/cloudflare-warp/mdm.xml ] || [ -n "$REGISTER_WHEN_MDM_EXISTS" ]; then
-        warp-cli registration new && echo "Warp client registered!"
-        # if a license key is provided, register the license
-        if [ -n "$WARP_LICENSE_KEY" ]; then
-            echo "License key found, registering license..."
-            warp-cli registration license "$WARP_LICENSE_KEY" && echo "Warp license registered!"
+if [[ ! -f /var/lib/cloudflare-warp/reg.json ]]; then
+    if [[ ! -f /var/lib/cloudflare-warp/mdm.xml || -n "${REGISTER_WHEN_MDM_EXISTS:-}" ]]; then
+        warp-cli --accept-tos registration new
+        log "WARP client registered"
+        if [[ -n "${WARP_LICENSE_KEY:-}" ]]; then
+            warp-cli --accept-tos registration license "$WARP_LICENSE_KEY"
+            log "WARP license applied"
         fi
     fi
-    # connect to the warp server
-    warp-cli --accept-tos connect
-else
-    echo "Warp client already registered, skip registration"
 fi
 
-# disable qlog if DEBUG_ENABLE_QLOG is empty
-if [ -z "$DEBUG_ENABLE_QLOG" ]; then
-    warp-cli --accept-tos debug qlog disable
-else
-    warp-cli --accept-tos debug qlog enable
+if [[ -n "${WARP_MODE:-}" ]]; then
+    warp-cli --accept-tos mode "$WARP_MODE"
+    log "Mode set to ${WARP_MODE}"
 fi
 
-# if WARP_ENABLE_NAT is provided, enable NAT and forwarding
-if [ -n "$WARP_ENABLE_NAT" ]; then
-    # switch to warp mode
-    echo "[NAT] Switching to warp mode..."
+if [[ -n "${WARP_TUNNEL_PROTOCOL:-}" ]]; then
+    warp-cli --accept-tos tunnel protocol set "$WARP_TUNNEL_PROTOCOL"
+    log "Tunnel protocol set to ${WARP_TUNNEL_PROTOCOL}"
+fi
+
+if [[ -n "${WARP_CUSTOM_ENDPOINT:-}" ]]; then
+    if warp-cli --accept-tos tunnel endpoint set "$WARP_CUSTOM_ENDPOINT"; then
+        log "Custom endpoint set to ${WARP_CUSTOM_ENDPOINT}"
+    else
+        log "WARN: failed to set custom endpoint ${WARP_CUSTOM_ENDPOINT}, using automatic selection"
+    fi
+fi
+
+warp-cli --accept-tos disconnect || true
+warp-cli --accept-tos connect
+
+if [[ -z "${DEBUG_ENABLE_QLOG:-}" ]]; then
+    warp-cli --accept-tos debug qlog disable || log "WARN: failed to disable qlog"
+else
+    warp-cli --accept-tos debug qlog enable || log "WARN: failed to enable qlog"
+fi
+
+if [[ -n "${WARP_ENABLE_NAT:-}" ]]; then
+    log "NAT mode: switching to warp mode"
     warp-cli --accept-tos mode warp
     warp-cli --accept-tos connect
-
-    # wait another seconds for the daemon to reconfigure
-    sleep "$WARP_SLEEP"
-
-    # enable NAT
-    echo "[NAT] Enabling NAT..."
-    sudo nft add table ip nat
-    sudo nft add chain ip nat WARP_NAT { type nat hook postrouting priority 100 \; }
-    sudo nft add rule ip nat WARP_NAT oifname "CloudflareWARP" masquerade
-    sudo nft add table ip mangle
-    sudo nft add chain ip mangle forward { type filter hook forward priority mangle \; }
-    sudo nft add rule ip mangle forward tcp flags syn tcp option maxseg size set rt mtu
-
-    sudo nft add table ip6 nat
-    sudo nft add chain ip6 nat WARP_NAT { type nat hook postrouting priority 100 \; }
-    sudo nft add rule ip6 nat WARP_NAT oifname "CloudflareWARP" masquerade
-    sudo nft add table ip6 mangle
-    sudo nft add chain ip6 mangle forward { type filter hook forward priority mangle \; }
-    sudo nft add rule ip6 mangle forward tcp flags syn tcp option maxseg size set rt mtu
+    nft add table ip nat
+    nft add chain ip nat WARP_NAT '{ type nat hook postrouting priority 100; }'
+    nft add rule ip nat WARP_NAT oifname "CloudflareWARP" masquerade
+    nft add table ip mangle
+    nft add chain ip mangle forward '{ type filter hook forward priority mangle; }'
+    nft add rule ip mangle forward tcp flags syn tcp option maxseg size set rt mtu
+    nft add table ip6 nat
+    nft add chain ip6 nat WARP_NAT '{ type nat hook postrouting priority 100; }'
+    nft add rule ip6 nat WARP_NAT oifname "CloudflareWARP" masquerade
+    nft add table ip6 mangle
+    nft add chain ip6 mangle forward '{ type filter hook forward priority mangle; }'
+    nft add rule ip6 mangle forward tcp flags syn tcp option maxseg size set rt mtu
 fi
 
-# start the proxy
-gost $GOST_ARGS
+deadline=$((SECONDS + WARP_CONNECT_TIMEOUT))
+until warp-cli --accept-tos status 2>/dev/null | grep -qw Connected; do
+    kill -0 "$warp_pid" 2>/dev/null || die "warp-svc exited while connecting"
+    if (( SECONDS >= deadline )); then
+        log "WARN: WARP not connected within ${WARP_CONNECT_TIMEOUT}s, continuing; healthcheck reports status"
+        break
+    fi
+    sleep 2
+done
+log "WARP status: $(warp-cli --accept-tos status 2>/dev/null || true)"
+
+read -r -a gost_args <<< "${GOST_ARGS:--L :1080}"
+if [[ -n "${GOST_AS_ROOT:-}" ]]; then
+    gost "${gost_args[@]}" &
+else
+    setpriv --reuid=65534 --regid=65534 --clear-groups gost "${gost_args[@]}" &
+fi
+gost_pid=$!
+log "gost started"
+
+rc=0
+wait -n "$warp_pid" "$gost_pid" || rc=$?
+log "Child process exited (code ${rc}), shutting down"
+kill -TERM "$warp_pid" "$gost_pid" 2>/dev/null || true
+wait || true
+exit "$rc"

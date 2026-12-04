@@ -1,78 +1,53 @@
-ARG BASE_IMAGE=ubuntu:22.04
+FROM debian:stable-slim
 
-FROM ${BASE_IMAGE}
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
-ARG WARP_VERSION
-ARG GOST_VERSION
-ARG COMMIT_SHA
-ARG TARGETPLATFORM
+ARG TARGETARCH
+ARG WARP_PACKAGE=cloudflare-mesh
 
-LABEL org.opencontainers.image.authors="cmj2002"
-LABEL org.opencontainers.image.url="https://github.com/cmj2002/warp-docker"
-LABEL WARP_VERSION=${WARP_VERSION}
-LABEL GOST_VERSION=${GOST_VERSION}
-LABEL COMMIT_SHA=${COMMIT_SHA}
+LABEL org.opencontainers.image.title="warp-docker" \
+    org.opencontainers.image.description="Headless Cloudflare WARP client with GOST proxy on Debian stable-slim" \
+    org.opencontainers.image.source="https://github.com/LordArrin/warp-docker" \
+    org.opencontainers.image.licenses="GPL-3.0-only"
 
-COPY entrypoint.sh /entrypoint.sh
-COPY ./healthcheck /healthcheck
-
-# install dependencies
-RUN case ${TARGETPLATFORM} in \
-      "linux/amd64")   export ARCH="amd64" ;; \
-      "linux/arm64")   export ARCH="armv8" ;; \
-      *) echo "Unsupported TARGETPLATFORM: ${TARGETPLATFORM}" && exit 1 ;; \
-    esac && \
-    echo "Building for ${TARGETPLATFORM} with GOST ${GOST_VERSION}" &&\
+RUN printf 'path-exclude=/usr/share/doc/*\npath-exclude=/usr/share/man/*\npath-exclude=/usr/share/info/*\npath-exclude=/usr/share/locale/*\n' > /etc/dpkg/dpkg.cfg.d/99-minimal && \
     apt-get update && \
-    apt-get upgrade -y && \
-    apt-get install -y curl gnupg lsb-release sudo jq ipcalc && \
-    curl https://pkg.cloudflareclient.com/pubkey.gpg | gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg && \
-    echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $(lsb_release -cs) main" | tee /etc/apt/sources.list.d/cloudflare-client.list && \
+    apt-get install -y --no-install-recommends ca-certificates curl gpg && \
+    curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg && \
+    . /etc/os-release && \
+    echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ ${VERSION_CODENAME} main" > /etc/apt/sources.list.d/cloudflare-client.list && \
     apt-get update && \
-    apt-get install -y cloudflare-warp && \
-    apt-get clean && \
-    apt-get autoremove -y && \
-    MAJOR_VERSION=$(echo ${GOST_VERSION} | cut -d. -f1) && \
-    MINOR_VERSION=$(echo ${GOST_VERSION} | cut -d. -f2) && \
-    # detect if version >= 2.12.0, which uses new filename syntax
-    if [ "${MAJOR_VERSION}" -ge 3 ] || [ "${MAJOR_VERSION}" -eq 2 -a "${MINOR_VERSION}" -ge 12 ]; then \
-      NAME_SYNTAX="new" && \
-      if [ "${TARGETPLATFORM}" = "linux/arm64" ]; then \
-        ARCH="arm64"; \
-      fi && \
-      FILE_NAME="gost_${GOST_VERSION}_linux_${ARCH}.tar.gz"; \
-    else \
-      NAME_SYNTAX="legacy" && \
-      FILE_NAME="gost-linux-${ARCH}-${GOST_VERSION}.gz"; \
-    fi && \
-    echo "File name: ${FILE_NAME}" && \
-    curl -LO https://github.com/ginuerzh/gost/releases/download/v${GOST_VERSION}/${FILE_NAME} && \
-    if [ "${NAME_SYNTAX}" = "new" ]; then \
-      tar -xzf ${FILE_NAME} -C /usr/bin/ gost; \
-    else \
-      gunzip ${FILE_NAME} && \
-      mv gost-linux-${ARCH}-${GOST_VERSION} /usr/bin/gost; \
-    fi && \
-    chmod +x /usr/bin/gost && \
-    chmod +x /entrypoint.sh && \
-    chmod +x /healthcheck/index.sh && \
-    useradd -m -s /bin/bash warp && \
-    echo "warp ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/warp
+    apt-get install -y --no-install-recommends "${WARP_PACKAGE}" dbus tini && \
+    arch="${TARGETARCH:-$(dpkg --print-architecture)}" && \
+    gost_url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/ginuerzh/gost/releases/latest)" && \
+    gost_version="${gost_url##*/v}" && \
+    curl -fsSL -o /tmp/gost.tar.gz "https://github.com/ginuerzh/gost/releases/download/v${gost_version}/gost_${gost_version}_linux_${arch}.tar.gz" && \
+    tar -xzf /tmp/gost.tar.gz -C /usr/local/bin gost && \
+    chmod 0755 /usr/local/bin/gost && \
+    rm -f /tmp/gost.tar.gz && \
+    rm -f /etc/apt/sources.list.d/cloudflare-client.list /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg && \
+    rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb /var/log/* && \
+    install -d -m 0755 /var/lib/cloudflare-warp /var/log/cloudflare-warp && \
+    (id -u messagebus >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin messagebus)
 
-USER warp
+COPY --chmod=0755 entrypoint.sh /entrypoint.sh
+COPY --chmod=0755 healthcheck/ /healthcheck/
+COPY LICENSE /licenses/LICENSE
 
-# Accept Cloudflare WARP TOS
-RUN mkdir -p /home/warp/.local/share/warp && \
-    echo -n 'yes' > /home/warp/.local/share/warp/accepted-tos.txt
+ENV GOST_ARGS="-L :1080" \
+    WARP_START_TIMEOUT="30" \
+    WARP_CONNECT_TIMEOUT="60" \
+    WARP_MODE="" \
+    WARP_TUNNEL_PROTOCOL="" \
+    WARP_CUSTOM_ENDPOINT="" \
+    REGISTER_WHEN_MDM_EXISTS="" \
+    WARP_LICENSE_KEY="" \
+    BETA_FIX_HOST_CONNECTIVITY="" \
+    WARP_ENABLE_NAT="" \
+    DEBUG_ENABLE_QLOG="" \
+    GOST_AS_ROOT=""
 
-ENV GOST_ARGS="-L :1080"
-ENV WARP_SLEEP=2
-ENV REGISTER_WHEN_MDM_EXISTS=
-ENV WARP_LICENSE_KEY=
-ENV BETA_FIX_HOST_CONNECTIVITY=
-ENV WARP_ENABLE_NAT=
-
-HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --retries=3 \
-  CMD /healthcheck/index.sh
-
-ENTRYPOINT ["/entrypoint.sh"]
+EXPOSE 1080
+STOPSIGNAL SIGTERM
+HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 CMD ["/healthcheck/index.sh"]
+ENTRYPOINT ["/usr/bin/tini", "-g", "--", "/entrypoint.sh"]

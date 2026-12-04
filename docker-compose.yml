@@ -1,31 +1,129 @@
-version: "3"
-
 services:
   warp:
-    image: caomingjun/warp
+    image: lordarrin/warp-docker:latest
+    # build: .
     container_name: warp
-    restart: always
-    # add removed rule back (https://github.com/opencontainers/runc/pull/3468)
+    restart: unless-stopped
+
+    # TUN device passed from the host: no mknod needed inside the container.
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    # Restores the device rule removed by some runtimes (Podman, old containerd).
     device_cgroup_rules:
       - 'c 10:200 rwm'
+
     ports:
-      - "1080:1080"
+      - "127.0.0.1:1080:1080"
+      # LAN exposure: bind to the host LAN IP and set credentials in GOST_ARGS.
+      # - "192.168.1.50:1080:1080"
+      # Never publish "1080:1080" without authentication: that is an open proxy.
+      # In-project consumers only: drop the whole ports block.
+
     environment:
-      - WARP_SLEEP=2
-      # - WARP_LICENSE_KEY= # optional
-      # - WARP_ENABLE_NAT=1 # enable nat
+      WARP_START_TIMEOUT: "30"
+      WARP_CONNECT_TIMEOUT: "60"
+
+      # --- Tunnel transport (optional) ---
+      # MASQUE is the client default; WireGuard is often filtered by DPI.
+      # WARP_TUNNEL_PROTOCOL: "MASQUE"
+      # WARP_TUNNEL_PROTOCOL: "WireGuard"
+      #
+      # Pin a specific edge endpoint. Useful when the default ingress ranges
+      # are throttled. Format: IP:PORT (IPv6 as [addr]:port).
+      # Known-good consumer MASQUE endpoints (UDP 443/500/1701/4500/4443/8443/8095):
+      # WARP_CUSTOM_ENDPOINT: "162.159.198.2:1701"
+      # WARP_CUSTOM_ENDPOINT: "162.159.199.2:1701"
+      # WARP_CUSTOM_ENDPOINT: "[2606:4700:103::2]:443"
+      # The value persists in ./data. To return to automatic selection:
+      #   docker exec warp warp-cli --accept-tos tunnel endpoint reset
+      #
+      # Client mode. warp+doh additionally encrypts DNS, which helps when the
+      # upstream resolver is poisoned. NAT mode below forces plain warp.
+      # WARP_MODE: "warp+doh"
+
+      # --- GOST listener (optional) ---
+      # Default: HTTP and SOCKS5 on one port, no authentication.
+      # GOST_ARGS: "-L :1080"
+      # With credentials (applies to both HTTP and SOCKS5):
+      # GOST_ARGS: "-L proxyuser:StrongPass123@:1080"
+      # Special characters in credentials: base64 of user:pass via ?auth=
+      # GOST_ARGS: "-L :1080?auth=cHJveHl1c2VyOlN0cm9uZ1Bhc3MxMjM="
+      # Chain into WARP local proxy mode (see docs/proxy-mode.md):
+      # GOST_ARGS: "-L :1080 -F=127.0.0.1:40000"
+      # Run GOST as root instead of nobody (needed for ports below 1024,
+      # together with NET_BIND_SERVICE in cap_add):
+      # GOST_AS_ROOT: "1"
+
+      # --- Account and registration (optional) ---
+      # WARP_LICENSE_KEY: "xxxxxxxx-xxxxxxxx-xxxxxxxx"
+      # Register a consumer account even when mdm.xml is present:
+      # REGISTER_WHEN_MDM_EXISTS: "1"
+
+      # --- Diagnostics (optional) ---
+      # Add host-connectivity checks and fixes to the healthcheck:
+      # BETA_FIX_HOST_CONNECTIVITY: "1"
+      # Keep QUIC qlog enabled (verbose, grows in /var/lib/cloudflare-warp):
+      # DEBUG_ENABLE_QLOG: "1"
+
+      # --- NAT gateway (optional, see docs/nat-gateway.md) ---
+      # WARP_ENABLE_NAT: "1"
+
     cap_add:
-      # Docker already have them, these are for podman users
-      - MKNOD
-      - AUDIT_WRITE
-      # additional required cap for warp, both for podman and docker
       - NET_ADMIN
+      - NET_RAW
+
+    security_opt:
+      - no-new-privileges:true
+
     sysctls:
-      - net.ipv6.conf.all.disable_ipv6=0
-      - net.ipv4.conf.all.src_valid_mark=1
-      # uncomment for nat
-      # - net.ipv4.ip_forward=1
-      # - net.ipv6.conf.all.forwarding=1
-      # - net.ipv6.conf.all.accept_ra=2
+      net.ipv6.conf.all.disable_ipv6: "0"
+      net.ipv4.conf.all.src_valid_mark: "1"
+      # Required for WARP_ENABLE_NAT only:
+      # net.ipv4.ip_forward: "1"
+      # net.ipv6.conf.all.forwarding: "1"
+      # net.ipv6.conf.all.accept_ra: "2"
+
     volumes:
       - ./data:/var/lib/cloudflare-warp
+
+    # --- Additional hardening (optional, validate before enabling) ---
+    # Read-only rootfs. WARP writes to /var/lib/cloudflare-warp (volume),
+    # /run, /tmp and /var/log/cloudflare-warp; extend tmpfs if it needs more.
+    # read_only: true
+    # tmpfs:
+    #   - /run:size=16m
+    #   - /tmp:size=16m
+    #   - /root:size=8m
+    #   - /var/log/cloudflare-warp:size=64m
+    #
+    # Drop the default capability set. This previously broke WARP startup;
+    # enable only after a full smoke test of the tunnel and the proxy.
+    # cap_drop:
+    #   - ALL
+    # Then re-add: NET_ADMIN, NET_RAW, SETUID, SETGID, DAC_OVERRIDE,
+    # CHOWN, FOWNER, NET_BIND_SERVICE.
+
+    pids_limit: 512
+    stop_grace_period: 30s
+
+    # healthcheck:
+    #   interval: 30s
+    #   timeout: 10s
+    #   start_period: 60s
+    #   retries: 5
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Example consumer in the same project. It reaches the proxy as warp:1080
+  # without any published port.
+  #
+  # app:
+  #   image: your/app:latest
+  #   depends_on:
+  #     - warp
+  #   environment:
+  #     PROXY_URL: "socks5h://warp:1080"

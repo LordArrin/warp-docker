@@ -1,0 +1,8 @@
+.git
+.github
+.gitignore
+.hadolint.yaml
+docker-compose*.yml
+docs
+data
+README.md
