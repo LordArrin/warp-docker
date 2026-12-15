@@ -2,68 +2,43 @@ name: Build and push image
 
 on:
   workflow_dispatch:
-    inputs:
-      variant:
-        description: "Variant to build"
-        type: choice
-        options:
-          - both
-          - modern
-          - baseline
-        default: both
-      gost_version:
-        description: "GOST version, empty means latest release"
-        type: string
-        default: ""
-      no_cache:
-        description: "Disable build cache (forces fresh WARP from apt)"
-        type: boolean
-        default: false
+
+concurrency:
+  group: build-and-push
+  cancel-in-progress: false
 
 permissions:
   contents: read
   actions: write
 
 env:
-  IMAGE_NAME: ${{ vars.IMAGE_NAME || 'lordarrin/warp-docker' }}
+  IMAGE_NAME: ghcr.io/${{ github.repository_owner }}/warp-docker
 
 jobs:
   prepare:
     runs-on: ubuntu-26.04
     outputs:
-      build_matrix: ${{ steps.matrix.outputs.build_matrix }}
-      merge_matrix: ${{ steps.matrix.outputs.merge_matrix }}
       gost_version: ${{ steps.gost.outputs.version }}
     steps:
-      - name: Resolve GOST version
+      - name: Check GHCR credentials
+        env:
+          GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
+        run: |
+          if [ -z "$GHCR_TOKEN" ]; then
+            echo "GHCR_TOKEN secret is not configured. Create a classic PAT with write:packages scope and save it as the GHCR_TOKEN repository secret." >&2
+            exit 1
+          fi
+      - name: Resolve latest GOST version
         id: gost
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          INPUT_VERSION: ${{ inputs.gost_version }}
         run: |
-          if [ -n "$INPUT_VERSION" ]; then
-            version="$INPUT_VERSION"
-          else
-            version=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/repos/go-gost/gost/releases/latest | jq -r '.tag_name' | sed 's/^v//')
-          fi
+          version=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/repos/go-gost/gost/releases/latest | jq -r '.tag_name' | sed 's/^v//')
           if ! echo "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
-            echo "Invalid GOST version: $version" >&2
+            echo "Failed to resolve GOST version: $version" >&2
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
-      - name: Build matrices
-        id: matrix
-        env:
-          VARIANT: ${{ inputs.variant }}
-        run: |
-          build='[{"variant":"baseline","arch":"amd64","platform":"linux/amd64","runner":"ubuntu-26.04","x86_march":"x86-64"},{"variant":"baseline","arch":"arm64","platform":"linux/arm64","runner":"ubuntu-26.04-arm","x86_march":"x86-64"},{"variant":"modern","arch":"amd64","platform":"linux/amd64","runner":"ubuntu-26.04","x86_march":"x86-64-v3"}]'
-          merge='[{"variant":"baseline","tag":"latest"},{"variant":"modern","tag":"latest-modern"}]'
-          if [ "$VARIANT" != "both" ]; then
-            build=$(echo "$build" | jq -c --arg v "$VARIANT" '[.[] | select(.variant == $v)]')
-            merge=$(echo "$merge" | jq -c --arg v "$VARIANT" '[.[] | select(.variant == $v)]')
-          fi
-          echo "build_matrix={\"include\":$build}" >> "$GITHUB_OUTPUT"
-          echo "merge_matrix={\"include\":$merge}" >> "$GITHUB_OUTPUT"
 
   build:
     needs: prepare
@@ -71,17 +46,34 @@ jobs:
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.prepare.outputs.build_matrix) }}
+      matrix:
+        include:
+          - variant: baseline
+            arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-26.04
+            x86_march: x86-64
+          - variant: baseline
+            arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-26.04-arm
+            x86_march: x86-64
+          - variant: modern
+            arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-26.04
+            x86_march: x86-64-v3
     steps:
       - name: Checkout
         uses: actions/checkout@v7
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
-      - name: Log in to Docker Hub
+      - name: Log in to GHCR
         uses: docker/login-action@v4
         with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GHCR_TOKEN }}
       - name: Build and push by digest
         id: build
         uses: docker/build-push-action@v7
@@ -89,15 +81,13 @@ jobs:
           context: .
           platforms: ${{ matrix.platform }}
           pull: true
-          no-cache: ${{ inputs.no_cache }}
+          no-cache: true
           outputs: type=image,name=${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
           build-args: |
             GOST_VERSION=${{ needs.prepare.outputs.gost_version }}
             X86_MARCH=${{ matrix.x86_march }}
             ARM_MARCH=armv8.0
             COMMIT_SHA=${{ github.sha }}
-          cache-from: type=gha,scope=${{ matrix.variant }}-${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.variant }}-${{ matrix.arch }}
       - name: Export digest
         run: |
           mkdir -p /tmp/digests
@@ -113,11 +103,16 @@ jobs:
 
   merge:
     needs: [prepare, build]
-    name: merge (${{ matrix.variant }})
+    name: merge (${{ matrix.tag }})
     runs-on: ubuntu-26.04
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.prepare.outputs.merge_matrix) }}
+      matrix:
+        include:
+          - variant: baseline
+            tag: latest
+          - variant: modern
+            tag: latest-modern
     steps:
       - name: Download digests
         uses: actions/download-artifact@v4
@@ -127,11 +122,12 @@ jobs:
           merge-multiple: true
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
-      - name: Log in to Docker Hub
+      - name: Log in to GHCR
         uses: docker/login-action@v4
         with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GHCR_TOKEN }}
       - name: Create manifest list and push
         working-directory: /tmp/digests
         run: |
