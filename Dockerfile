@@ -1,37 +1,71 @@
-FROM gogost/gost:3.3.3 AS gost
+ARG BASE_IMAGE=debian:stable-slim
 
-FROM debian:stable-slim
+FROM ${BASE_IMAGE}
 
-SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+ARG GOST_VERSION=3.3.3
+ARG X86_MARCH=x86-64
+ARG ARM_MARCH=armv8.0
+ARG TARGETARCH
+ARG COMMIT_SHA
 
-ARG WARP_PACKAGE=cloudflare-mesh
+LABEL org.opencontainers.image.title="warp-docker" \
+      org.opencontainers.image.source="https://github.com/cmj2002/warp-docker" \
+      GOST_VERSION=${GOST_VERSION} \
+      COMMIT_SHA=${COMMIT_SHA}
 
-RUN printf 'path-exclude=/usr/share/doc/*\npath-exclude=/usr/share/man/*\npath-exclude=/usr/share/info/*\npath-exclude=/usr/share/locale/*\n' > /etc/dpkg/dpkg.cfg.d/99-minimal && \
-    apt-get update && \
-    apt-get install -y --no-install-recommends ca-certificates curl gpg && \
-    curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg && \
-    . /etc/os-release && \
-    echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ ${VERSION_CODENAME} main" > /etc/apt/sources.list.d/cloudflare-client.list && \
-    apt-get update && \
-    apt-get install -y --no-install-recommends "${WARP_PACKAGE}" dbus tini && \
-    rm -f /etc/apt/sources.list.d/cloudflare-client.list /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg && \
-    rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb /var/log/* && \
-    install -d -m 0755 /var/lib/cloudflare-warp /var/log/cloudflare-warp && \
-    (id -u messagebus >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin messagebus)
+COPY entrypoint.sh /entrypoint.sh
+COPY healthcheck /healthcheck
 
-COPY --from=gost /bin/gost /usr/local/bin/gost
-COPY --chmod=0755 entrypoint.sh /entrypoint.sh
-COPY --chmod=0755 healthcheck/ /healthcheck/
-RUN chmod 0755 /usr/local/bin/gost
+RUN set -eux; \
+    case "${TARGETARCH}" in \
+      amd64) \
+        case "${X86_MARCH}" in \
+          x86-64) gost_arch="amd64" ;; \
+          x86-64-v3) gost_arch="amd64v3" ;; \
+          *) echo "Unsupported X86_MARCH: ${X86_MARCH} (available: x86-64, x86-64-v3)" >&2; exit 1 ;; \
+        esac ;; \
+      arm64) \
+        case "${ARM_MARCH}" in \
+          armv8.0) gost_arch="arm64" ;; \
+          *) echo "Unsupported ARM_MARCH: ${ARM_MARCH} (prebuilt GOST releases provide only baseline arm64, i.e. armv8.0)" >&2; exit 1 ;; \
+        esac ;; \
+      *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+      ca-certificates curl gnupg sudo jq ipcalc dbus iproute2 nftables; \
+    curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg \
+      | gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg; \
+    . /etc/os-release; \
+    echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ ${VERSION_CODENAME} main" \
+      > /etc/apt/sources.list.d/cloudflare-client.list; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends cloudflare-mesh; \
+    curl -fsSL -o /tmp/gost.tar.gz \
+      "https://github.com/go-gost/gost/releases/download/v${GOST_VERSION}/gost_${GOST_VERSION}_linux_${gost_arch}.tar.gz"; \
+    tar -xzf /tmp/gost.tar.gz -C /usr/bin gost; \
+    rm /tmp/gost.tar.gz; \
+    chmod +x /usr/bin/gost /entrypoint.sh /healthcheck/index.sh; \
+    apt-get clean; \
+    rm -rf /var/lib/apt/lists/*; \
+    useradd -m -s /bin/bash warp; \
+    echo "warp ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/warp
 
-ENV GOST_ARGS="-L :1080?udp=true&notls=true" \
-    WARP_START_TIMEOUT="30" \
-    WARP_CONNECT_TIMEOUT="60" \
-    WARP_WATCHDOG_INTERVAL="15" \
-    WARP_RECONNECT_AFTER="60" \
-    WARP_LICENSE_KEY=""
+USER warp
+
+RUN mkdir -p /home/warp/.local/share/warp && \
+    printf 'yes' > /home/warp/.local/share/warp/accepted-tos.txt
+
+ENV GOST_ARGS="-L :1080" \
+    WARP_SLEEP=2 \
+    REGISTER_WHEN_MDM_EXISTS= \
+    WARP_LICENSE_KEY= \
+    BETA_FIX_HOST_CONNECTIVITY= \
+    WARP_ENABLE_NAT=
 
 EXPOSE 1080
-STOPSIGNAL SIGTERM
-HEALTHCHECK --interval=30s --timeout=10s --start-period=90s --retries=3 CMD ["/healthcheck/index.sh"]
-ENTRYPOINT ["/usr/bin/tini", "-g", "--", "/entrypoint.sh"]
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --retries=3 \
+  CMD ["/healthcheck/index.sh"]
+
+ENTRYPOINT ["/entrypoint.sh"]
